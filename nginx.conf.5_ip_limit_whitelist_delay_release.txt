@@ -1,0 +1,350 @@
+worker_processes auto;
+error_log /var/log/openresty/error.log warn;
+
+events {
+    worker_connections 8192;
+}
+
+http {
+    include       mime.types;
+    default_type  application/octet-stream;
+    log_format main '$remote_addr [$time_local] $status "$request" "$http_user_agent"';
+    access_log /var/log/openresty/access.log main;
+
+    sendfile on;
+    tcp_nopush on;
+    tcp_nodelay on;
+    keepalive_timeout 310;
+
+    lua_shared_dict ip_conn_store 10m;
+    lua_shared_dict global_store   1m;
+    lua_shared_dict lock_store     1m;
+    lua_shared_dict allowlist_store 1m;
+
+    init_by_lua_block {
+        ngx.shared.ip_conn_store:flush_all()
+        ngx.shared.global_store:flush_all()
+        ngx.shared.allowlist_store:flush_all()
+        ngx.shared.global_store:set("unique_ip_count", 0)
+    }
+
+    init_worker_by_lua_block {
+        local conn_dict = ngx.shared.ip_conn_store
+        local global_dict = ngx.shared.global_store
+        local resty_lock = require "resty.lock"
+
+        local function clean_stale()
+            local keys = conn_dict:get_keys(0)
+            local now = ngx.time()
+
+            for _, key in ipairs(keys) do
+                local ip = key:match("^cnt:(.+)$")
+                if not ip then goto continue end
+
+                local lock, err = resty_lock:new("lock_store")
+                if not lock then goto continue end
+                local elapsed, err = lock:lock(ip, 0)
+                if not elapsed then goto continue end
+
+                local cnt = conn_dict:get(key) or 0
+                local hold_key = "hold:" .. ip
+                local hold_expire = conn_dict:get(hold_key) or 0
+
+                if tonumber(cnt) > 0 then
+                    lock:unlock()
+                    goto continue
+                end
+                if tonumber(hold_expire) > now then
+                    lock:unlock()
+                    goto continue
+                end
+
+                conn_dict:delete(key)
+                conn_dict:delete("ts:" .. ip)
+                conn_dict:delete(hold_key)
+
+                local counted_key = "counted:" .. ip
+                if conn_dict:get(counted_key) then
+                    global_dict:incr("unique_ip_count", -1)
+                    conn_dict:delete(counted_key)
+                end
+
+                lock:unlock()
+                ::continue::
+            end
+        end
+
+        clean_stale()
+        if ngx.worker.id() == 0 then
+            ngx.timer.every(120, clean_stale)
+        end
+    }
+
+    server {
+        listen 8000;
+        server_name _;
+        set $vllm_backend http://127.0.0.1:64000;
+        set $max_unique_ip 5;
+        set $ip_hold_delay_sec 60;
+        set $max_single_ip_conn 100;
+
+        location = /admin/allowlist {
+            allow 127.0.0.1;
+            deny all;
+            content_by_lua_block {
+                local cjson = require("cjson")
+                local allowlist_dict = ngx.shared.allowlist_store
+                ngx.header["Content-Type"] = "application/json"
+                local method = ngx.var.request_method
+
+                if method == "GET" then
+                    local all_keys = allowlist_dict:get_keys(0)
+                    ngx.say(cjson.encode({
+                        code = 0,
+                        msg = "success",
+                        allowlist = all_keys
+                    }))
+                    return
+                end
+
+                ngx.req.read_body()
+                local body_str = ngx.req.get_body_data()
+                if not body_str then
+                    ngx.status = 400
+                    ngx.say(cjson.encode({code=-1, msg="empty request body"}))
+                    return
+                end
+                local ok, body = pcall(cjson.decode, body_str)
+                if not ok or type(body.ip) ~= "string" then
+                    ngx.status = 400
+                    ngx.say(cjson.encode({code=-1, msg="body format error, {\"ip\":\"x.x.x.x\"}"}))
+                    return
+                end
+                local target_ip = body.ip
+                if not target_ip:match("^%d+%.%d+%.%d+%.%d+$") then
+                    ngx.status = 400
+                    ngx.say(cjson.encode({code=-1, msg="invalid ipv4 address"}))
+                    return
+                end
+
+                if method == "POST" then
+                    allowlist_dict:set(target_ip, true)
+                    ngx.say(cjson.encode({code=0, msg="added", ip=target_ip}))
+                    return
+                end
+
+                if method == "DELETE" then
+                    allowlist_dict:delete(target_ip)
+                    ngx.say(cjson.encode({code=0, msg="removed", ip=target_ip}))
+                    return
+                end
+
+                ngx.status = 405
+                ngx.say(cjson.encode({code=-1, msg="support GET/POST/DELETE only"}))
+            }
+        }
+
+        location = /admin/ips {
+            allow 127.0.0.1;
+            deny all;
+            content_by_lua_block {
+                local conn_dict = ngx.shared.ip_conn_store
+                local global_store = ngx.shared.global_store
+                local allowlist_dict = ngx.shared.allowlist_store
+                local cjson = require("cjson")
+
+                local total = global_store:get("unique_ip_count") or 0
+                local keys = conn_dict:get_keys(0)
+                local ips = {}
+                local now = ngx.time()
+
+                for _, key in ipairs(keys) do
+                    local ip = key:match("^cnt:(.+)$")
+                    if not ip then goto continue end
+                    local cnt = conn_dict:get(key) or 0
+                    local ts = conn_dict:get("ts:"..ip) or 0
+                    local hold_exp = conn_dict:get("hold:"..ip) or 0
+                    table.insert(ips, {
+                        ip = ip,
+                        connections = tonumber(cnt),
+                        last_active = tonumber(ts),
+                        hold_expire = tonumber(hold_exp),
+                        in_hold_window = tonumber(hold_exp) > now,
+                        in_allowlist = allowlist_dict:get(ip) ~= nil
+                    })
+                    ::continue::
+                end
+
+                ngx.header["Content-Type"] = "application/json"
+                ngx.say(cjson.encode({
+                    total_unique_ips = total,
+                    max_limit = tonumber(ngx.var.max_unique_ip),
+                    hold_delay_second = tonumber(ngx.var.ip_hold_delay_sec),
+                    ips = ips
+                }))
+            }
+        }
+
+        location / {
+            access_by_lua_block {
+                local resty_lock = require "resty.lock"
+                local conn_dict = ngx.shared.ip_conn_store
+                local global_store = ngx.shared.global_store
+                local allowlist_dict = ngx.shared.allowlist_store
+                local cjson = require("cjson")
+
+                local max_ip = tonumber(ngx.var.max_unique_ip)
+                local max_single_ip_conn = tonumber(ngx.var.max_single_ip_conn)
+                local hold_delay = tonumber(ngx.var.ip_hold_delay_sec)
+                local now = ngx.time()
+
+                local xff = ngx.var.http_x_forwarded_for or ""
+                local client_ip = xff:match("^%s*([%d%.]+)") or ngx.var.remote_addr
+                local is_allow_ip = allowlist_dict:get(client_ip) ~= nil
+
+                if ngx.var.request_method == "OPTIONS" then
+                    ngx.header["Access-Control-Allow-Origin"] = "*"
+                    ngx.header["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
+                    ngx.header["Access-Control-Allow-Headers"] = "Authorization,Content-Type"
+                    ngx.status = 204
+                    ngx.exit(204)
+                end
+
+                local cnt_key = "cnt:" .. client_ip
+                local ts_key  = "ts:" .. client_ip
+                local hold_key = "hold:" .. client_ip
+                local counted_key = "counted:" .. client_ip
+
+                local lock, err = resty_lock:new("lock_store")
+                if not lock then
+                    ngx.log(ngx.ERR, "create lock fail: ", err)
+                    ngx.exit(500)
+                end
+                local elapsed, err = lock:lock(client_ip, 5)
+                if not elapsed then
+                    ngx.log(ngx.ERR, "lock timeout ip: ", client_ip, " err: ", err)
+                    ngx.exit(500)
+                end
+
+                local curr_cnt = conn_dict:get(cnt_key)
+                local hold_expire = conn_dict:get(hold_key) or 0
+                local in_hold = tonumber(hold_expire) > now
+
+                if (curr_cnt and tonumber(curr_cnt) > 0) or in_hold then
+                    conn_dict:delete(hold_key)
+                    local new_cnt = conn_dict:incr(cnt_key, 1, 0)
+                    conn_dict:set(ts_key, now)
+
+                    if new_cnt > max_single_ip_conn then
+                        conn_dict:incr(cnt_key, -1)
+                        lock:unlock()
+                        ngx.header["Content-Type"] = "application/json"
+                        ngx.header["Retry-After"] = "20"
+                        ngx.status = 429
+                        ngx.say(cjson.encode({
+                            error = {
+                                message = "Too many connections from this IP",
+                                type = "conn_limit"
+                            }
+                        }))
+                        ngx.exit(ngx.OK)
+                    end
+                    lock:unlock()
+                else
+                    if curr_cnt then
+                        if conn_dict:get(counted_key) then
+                            global_store:incr("unique_ip_count", -1)
+                            conn_dict:delete(counted_key)
+                        end
+                        conn_dict:delete(cnt_key)
+                        conn_dict:delete(ts_key)
+                        conn_dict:delete(hold_key)
+                    end
+
+                    local global_cnt = global_store:get("unique_ip_count") or 0
+                    if not is_allow_ip and global_cnt >= max_ip then
+                        lock:unlock()
+                        ngx.header["Content-Type"] = "application/json"
+                        ngx.header["Retry-After"] = "20"
+                        ngx.status = 429
+                        ngx.say(cjson.encode({
+                            error = {
+                                message = "Maximum unique online IP limit reached (" .. max_ip .. ")",
+                                type = "ip_limit"
+                            }
+                        }))
+                        ngx.exit(ngx.OK)
+                    end
+
+                    local ok, err = conn_dict:safe_set(cnt_key, 1)
+                    if not ok then
+                        lock:unlock()
+                        ngx.log(ngx.ERR, "set cnt fail ip=", client_ip, " err=", err)
+                        ngx.exit(500)
+                    end
+                    conn_dict:set(ts_key, now)
+
+                    if not is_allow_ip then
+                        global_store:incr("unique_ip_count", 1)
+                        conn_dict:set(counted_key, "1")
+                    end
+                    lock:unlock()
+                end
+
+                local ip_snapshot = client_ip
+                local released = false
+
+                local function release_conn()
+                    if released then return end
+                    released = true
+                    local rlock, err = resty_lock:new("lock_store")
+                    if not rlock then return end
+                    local elapsed, err = rlock:lock(ip_snapshot, 3)
+                    if not elapsed then return end
+
+                    local cnt = conn_dict:get(cnt_key) or 0
+                    if tonumber(cnt) <= 0 then
+                        rlock:unlock()
+                        return
+                    end
+                    local new_cnt = conn_dict:incr(cnt_key, -1)
+                    if new_cnt == 0 then
+                        local hold_exp_ts = ngx.time() + hold_delay
+                        conn_dict:set(hold_key, hold_exp_ts)
+                    end
+                    rlock:unlock()
+                end
+
+                ngx.ctx.release_conn = release_conn
+                ngx.on_abort(release_conn)
+            }
+
+            proxy_pass $vllm_backend;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_buffer_size 4k;
+            proxy_buffers 4 4k;
+            proxy_max_temp_file_size 0;
+
+            proxy_connect_timeout 30s;
+            proxy_read_timeout 300s;
+            proxy_send_timeout 300s;
+
+            add_header Access-Control-Allow-Origin * always;
+            add_header Access-Control-Allow-Methods GET,POST,OPTIONS always;
+            add_header Access-Control-Allow-Headers Authorization,Content-Type always;
+
+            log_by_lua_block {
+                if ngx.ctx.release_conn then
+                    ngx.ctx.release_conn()
+                end
+            }
+        }
+    }
+}

@@ -1,0 +1,11 @@
+# 开发过程产物
+.superpowers/
+
+# 运行时生成的目录内容（保留 .gitkeep）
+stats/*.json
+stats/*.tmp
+logs/*.log
+
+# 系统文件
+*.swp
+.DS_Store
