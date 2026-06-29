@@ -51,6 +51,10 @@ class TestNginxConfig(unittest.TestCase):
         self.assertIn("location = /stats.json", self.conf)
         self.assertIn("admin_locations.lua", self.conf)
 
+    def test_metrics_location(self):
+        """location = /metrics must exist (Prometheus format)."""
+        self.assertIn("location = /metrics", self.conf)
+
     def test_listen_8000(self):
         self.assertIn("listen 8000", self.conf)
 

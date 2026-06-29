@@ -117,5 +117,58 @@ assert(error_resp.error:find("/unknown") ~= nil,
   string.format("FAIL - error message should contain '/unknown', got: %s", error_resp.error))
 
 print("PASS - unknown endpoint returns correct error")
+
+-- =============================================================================
+-- Test 3: GET /metrics returns Prometheus text format
+-- =============================================================================
+print("")
+print("=== Test 3: GET /metrics (Prometheus format) ===")
+
+-- Reset state
+_mdata = {}
+_output = nil
+ngx.header = {}
+ngx.var.uri = "/metrics"
+
+-- Preset data
+_mdata["req_count"] = 100
+_mdata["req_length_sum"] = 5000
+_mdata["ip_seen:10.0.0.1"] = true
+_mdata["ip_requests:10.0.0.1"] = 60
+_mdata["req_length_sum:10.0.0.1"] = 3000
+_mdata["ip_seen:10.0.0.2"] = true
+_mdata["ip_requests:10.0.0.2"] = 40
+_mdata["req_length_sum:10.0.0.2"] = 2000
+
+ok, err = pcall(dofile, "/root/project/simple_openresty/conf/admin_locations.lua")
+
+if err ~= nil and err:find("__exit_called__") then
+  -- Expected
+elseif not ok then
+  print("FAIL - unexpected error: " .. tostring(err))
+  os.exit(1)
+end
+
+if _output == nil then
+  print("FAIL - no output captured from ngx.say")
+  os.exit(1)
+end
+
+local metrics = _output
+
+-- 验证 Prometheus 格式关键行
+assert(metrics:find("# HELP proxy_requests_total"), "FAIL - missing HELP for proxy_requests_total")
+assert(metrics:find("# TYPE proxy_requests_total counter"), "FAIL - missing TYPE for proxy_requests_total")
+assert(metrics:find("proxy_requests_total 100"), "FAIL - missing counter value 100")
+assert(metrics:find("# HELP proxy_request_length_chars_avg"), "FAIL - missing HELP for avg length gauge")
+assert(metrics:find("proxy_request_length_chars_avg 50.000"), "FAIL - missing avg length value 50.000")
+assert(metrics:find('# TYPE proxy_ip_requests_total counter'), "FAIL - missing TYPE for per-IP counter")
+assert(metrics:find('proxy_ip_requests_total{ip="10.0.0.1"} 60'), "FAIL - missing per-IP counter for 10.0.0.1")
+assert(metrics:find('proxy_ip_requests_total{ip="10.0.0.2"} 40'), "FAIL - missing per-IP counter for 10.0.0.2")
+assert(metrics:find('proxy_ip_request_length_chars_avg{ip="10.0.0.1"} 50.000'), "FAIL - missing per-IP avg for 10.0.0.1")
+assert(ngx.header["Content-Type"] == "text/plain; version=0.0.4",
+  string.format("FAIL - Content-Type expected text/plain; version=0.0.4, got %s", tostring(ngx.header["Content-Type"])))
+
+print("PASS - all Prometheus format assertions passed")
 print("")
 print("=== ALL TESTS PASSED ===")
